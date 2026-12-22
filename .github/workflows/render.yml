@@ -1,0 +1,134 @@
+name: Render ong noi sieu trom (doan mo dau)
+on:
+  workflow_dispatch:
+    inputs:
+      fps:
+        description: "Khung hinh moi giay"
+        type: choice
+        options: ["30", "24", "60"]
+        default: "30"
+      chunk_frames:
+        description: "So khung moi may (tu tang neu vuot 20 may)"
+        default: "20"
+permissions:
+  contents: read
+env:
+  BPY_VERSION: "5.3.1"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      total: ${{ steps.p.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Check files and split into chunks
+        id: p
+        env:
+          FPS: ${{ inputs.fps }}
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          set -euo pipefail
+          for f in engine/film.py engine/room.py engine/cast.py engine/hero.py engine/gait.py engine/toonlib.py engine/lighting.py engine/tex/sky.png engine/tex/tile.png engine/tex/pic.png engine/tex/cal.png audio/mix.m4a; do
+            test -s "$f" || { echo "::error::Thieu file $f trong project.zip"; exit 1; }
+          done
+          TOTAL=$(python3 engine/film.py --count --fps "$FPS")
+          python3 - "$TOTAL" "$CHUNK" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys, json
+          total, chunk = int(sys.argv[1]), max(1, int(sys.argv[2]))
+          chunk = max(chunk, -(-total // 20))
+          jobs = [{"id": "%03d" % i, "start": s, "end": min(s + chunk, total)} for i, s in enumerate(range(0, total, chunk))]
+          print("matrix=" + json.dumps({"include": jobs}))
+          print("total=%d" % total)
+          PY
+          cat "$GITHUB_OUTPUT"
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Blender (bpy) and software OpenGL
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1 libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxext6 libxkbcommon0 libsm6 libice6 libgomp1
+          pip install --no-cache-dir "bpy==$BPY_VERSION" numpy || { echo "Thu lai lan 2"; sleep 15; pip install --no-cache-dir "bpy==$BPY_VERSION" numpy; }
+      - name: Render frames ${{ matrix.start }} - ${{ matrix.end }}
+        env:
+          FPS: ${{ inputs.fps }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          ID: ${{ matrix.id }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -uo pipefail
+          mkdir -p frames chunks
+          python engine/film.py --start "$START" --end "$END" --fps "$FPS" --out frames > render.log 2>&1 &
+          PID=$!
+          tail -f --pid=$PID render.log | grep --line-buffered -E "^(BUILD|FRAME)" &
+          wait $PID; RC=$?
+          if [ "$RC" -ne 0 ]; then echo "::error::Render loi (ma $RC)"; grep -v EGL render.log | tail -25; exit 1; fi
+          N=$(find frames -name '[0-9]*.png' | wc -l)
+          if [ "$N" -ne $((END-START)) ]; then echo "::error::Thieu khung: co $N, can $((END-START))"; grep -v EGL render.log | tail -25; exit 1; fi
+          ffmpeg -y -v error -framerate "$FPS" -start_number "$START" -i frames/%05d.png -vf "scale=1920:1080:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p" -c:v libx264 -preset fast -crf 9 -g "$FPS" -bf 0 -video_track_timescale 90000 -colorspace bt709 -color_primaries bt709 -color_trc bt709 "chunks/$ID.mp4"
+          ls -la chunks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.id }}
+          path: chunks/${{ matrix.id }}.mp4
+          if-no-files-found: error
+          retention-days: 1
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Join, add voice and sound effects, check
+        env:
+          FPS: ${{ inputs.fps }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+        run: |
+          set -euo pipefail
+          for f in $(ls chunks/*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy joined.mp4
+          count() { ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nk=1:nw=1 "$1" | head -1; }
+          N=$(count joined.mp4)
+          if [ "$N" -ne "$TOTAL" ]; then echo "::error::Ghep duoc $N khung, can $TOTAL"; exit 1; fi
+          mkdir -p out
+          ffmpeg -y -v error -i joined.mp4 -i audio/mix.m4a -map 0:v -map 1:a -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart out/tmp.mp4
+          mv out/tmp.mp4 out/ong_noi_sieu_trom_mo_dau.mp4
+          M=$(count out/ong_noi_sieu_trom_mo_dau.mp4)
+          python3 -c "import sys; a,b=map(int,sys.argv[1:]); print('Khung cuoi:',b,'/',a); abs(a-b)>2 and print('::warning::Lech so khung')" "$TOTAL" "$M"
+          ffprobe -v error -show_entries stream=codec_type,width,height,duration -of compact out/ong_noi_sieu_trom_mo_dau.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-ong-noi-sieu-trom
+          path: out/ong_noi_sieu_trom_mo_dau.mp4
+          if-no-files-found: warn
